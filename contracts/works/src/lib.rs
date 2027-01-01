@@ -7,7 +7,7 @@
 use levykeep_interfaces::{Estate, FundClient, RegistryClient, TTL_EXTEND_TO, TTL_THRESHOLD};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
-    String,
+    String, Vec,
 };
 
 #[cfg(test)]
@@ -21,6 +21,8 @@ pub const MAX_QUOTES: u32 = 10;
 pub const MAX_VOTING_SECS: u64 = 60 * 24 * 60 * 60;
 /// Longest accepted title, in bytes.
 pub const MAX_TITLE_LEN: u32 = 96;
+/// Most jobs returned by one `works_of` call.
+pub const MAX_PAGE: u32 = 50;
 
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +44,7 @@ pub enum Error {
     VotingStillOpen = 14,
     AlreadyVoted = 15,
     Overflow = 16,
+    ReserveTooLow = 17,
 }
 
 #[contracttype]
@@ -54,6 +57,12 @@ enum DataKey {
     Work(u64),
     Quote(u64, u32),
     Vote(u64, u32),
+    /// Jobs proposed for an estate.
+    EstateWorks(u64),
+    /// An estate's nth job, counting from 1.
+    EstateWork(u64, u32),
+    /// Reserve money promised to jobs that are being voted on or approved.
+    Committed(u64),
 }
 
 #[contracttype]
@@ -197,6 +206,11 @@ impl WorksContract {
             deadline: 0,
         };
         save(&env, &DataKey::Work(work_id), &work);
+        let position = estate_works(&env, estate_id)
+            .checked_add(1)
+            .ok_or(Error::Overflow)?;
+        save(&env, &DataKey::EstateWorks(estate_id), &position);
+        save(&env, &DataKey::EstateWork(estate_id, position), &work_id);
         WorkProposed {
             estate_id,
             work_id,
@@ -257,7 +271,8 @@ impl WorksContract {
         Ok(quote_id)
     }
 
-    /// Puts one quote to the owners. Quotes are frozen from here on.
+    /// Puts one quote to the owners and sets its amount aside in the reserve.
+    /// Quotes are frozen from here on.
     pub fn open_vote(env: Env, work_id: u64, quote_id: u32, voting_secs: u64) -> Result<(), Error> {
         let mut work = load_work(&env, work_id)?;
         estate(&env, work.estate_id).manager.require_auth();
@@ -265,10 +280,18 @@ impl WorksContract {
         if work.quote_count < MIN_QUOTES {
             return Err(Error::NotEnoughQuotes);
         }
-        load_quote(&env, work_id, quote_id)?;
+        let quote = load_quote(&env, work_id, quote_id)?;
         if voting_secs < min_voting_secs(&env) || voting_secs > MAX_VOTING_SECS {
             return Err(Error::InvalidVotingPeriod);
         }
+        let reserve = fund(&env).fund(&work.estate_id).reserve;
+        let committed = load_committed(&env, work.estate_id)
+            .checked_add(quote.amount)
+            .ok_or(Error::Overflow)?;
+        if committed > reserve {
+            return Err(Error::ReserveTooLow);
+        }
+        save(&env, &DataKey::Committed(work.estate_id), &committed);
         work.status = Status::Voting;
         work.chosen_quote = quote_id;
         work.deadline = env
@@ -322,6 +345,7 @@ impl WorksContract {
         if u64::from(work.yes) * 2 > units {
             set_status(&env, work_id, &mut work, Status::Approved);
         } else if u64::from(work.no) * 2 >= units {
+            release(&env, work_id, &work)?;
             set_status(&env, work_id, &mut work, Status::Rejected);
         } else {
             save(&env, &DataKey::Work(work_id), &work);
@@ -336,6 +360,7 @@ impl WorksContract {
         if env.ledger().timestamp() < work.deadline {
             return Err(Error::VotingStillOpen);
         }
+        release(&env, work_id, &work)?;
         set_status(&env, work_id, &mut work, Status::Rejected);
         Ok(())
     }
@@ -343,16 +368,17 @@ impl WorksContract {
     /// Confirms the job is done and pays the chosen contractor from the reserve.
     pub fn confirm_and_pay(env: Env, work_id: u64) -> Result<(), Error> {
         let mut work = load_work(&env, work_id)?;
-        estate(&env, work.estate_id).chair.require_auth();
+        let estate = estate(&env, work.estate_id);
+        estate.chair.require_auth();
         expect_status(&work, Status::Approved)?;
         let quote = load_quote(&env, work_id, work.chosen_quote)?;
+        // The chair or manager may have changed since this contractor quoted.
+        if quote.contractor == estate.chair || quote.contractor == estate.manager {
+            return Err(Error::ContractorIsOfficer);
+        }
+        release(&env, work_id, &work)?;
         set_status(&env, work_id, &mut work, Status::Paid);
-        let fund = instance_address(&env, &DataKey::Fund);
-        FundClient::new(&env, &fund).release_reserve(
-            &work.estate_id,
-            &quote.contractor,
-            &quote.amount,
-        );
+        fund(&env).release_reserve(&work.estate_id, &quote.contractor, &quote.amount);
         Ok(())
     }
 
@@ -362,6 +388,7 @@ impl WorksContract {
         estate(&env, work.estate_id).chair.require_auth();
         match work.status {
             Status::Quoting | Status::Voting | Status::Approved => {
+                release(&env, work_id, &work)?;
                 set_status(&env, work_id, &mut work, Status::Cancelled);
                 Ok(())
             }
@@ -375,6 +402,34 @@ impl WorksContract {
 
     pub fn quote(env: Env, work_id: u64, quote_id: u32) -> Result<Quote, Error> {
         load_quote(&env, work_id, quote_id)
+    }
+
+    /// Ids of an estate's jobs, oldest first. `start` counts from 1 and `limit`
+    /// is capped at `MAX_PAGE`.
+    pub fn works_of(env: Env, estate_id: u64, start: u32, limit: u32) -> Vec<u64> {
+        let first = start.max(1);
+        let last = first
+            .saturating_add(limit.min(MAX_PAGE))
+            .saturating_sub(1)
+            .min(estate_works(&env, estate_id));
+        let mut ids = Vec::new(&env);
+        for position in first..=last {
+            let key = DataKey::EstateWork(estate_id, position);
+            if let Some(id) = env.storage().persistent().get(&key) {
+                ids.push_back(id);
+            }
+        }
+        ids
+    }
+
+    /// Number of jobs proposed for an estate.
+    pub fn works_count_of(env: Env, estate_id: u64) -> u32 {
+        estate_works(&env, estate_id)
+    }
+
+    /// Reserve money set aside for jobs under vote or approved.
+    pub fn committed(env: Env, estate_id: u64) -> i128 {
+        load_committed(&env, estate_id)
     }
 
     /// How a unit voted, or nothing if it has not voted.
@@ -397,6 +452,35 @@ impl WorksContract {
     pub fn min_voting_secs(env: Env) -> u64 {
         min_voting_secs(&env)
     }
+}
+
+/// Frees the money set aside for a job. Jobs still collecting quotes hold none.
+fn release(env: &Env, work_id: u64, work: &Work) -> Result<(), Error> {
+    if work.chosen_quote == 0 {
+        return Ok(());
+    }
+    let quote = load_quote(env, work_id, work.chosen_quote)?;
+    let left = load_committed(env, work.estate_id) - quote.amount;
+    save(env, &DataKey::Committed(work.estate_id), &left);
+    Ok(())
+}
+
+fn load_committed(env: &Env, estate_id: u64) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Committed(estate_id))
+        .unwrap_or(0)
+}
+
+fn estate_works(env: &Env, estate_id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::EstateWorks(estate_id))
+        .unwrap_or(0)
+}
+
+fn fund(env: &Env) -> FundClient<'_> {
+    FundClient::new(env, &instance_address(env, &DataKey::Fund))
 }
 
 fn expect_status(work: &Work, status: Status) -> Result<(), Error> {

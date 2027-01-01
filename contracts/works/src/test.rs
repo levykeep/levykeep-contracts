@@ -298,13 +298,108 @@ fn quotes_are_capped_and_frozen_once_voting_opens() {
 }
 
 #[test]
-fn a_short_reserve_leaves_the_job_approved() {
+fn a_vote_cannot_open_beyond_the_reserve() {
     let s = setup(1);
-    let (work, contractor) = s.voting(1_001);
+    let work = s.propose();
+    s.quote(work, 1_001);
+    s.quote(work, 1_000);
+    assert_eq!(
+        s.works.try_open_vote(&work, &1, &HOUR),
+        Err(Ok(Error::ReserveTooLow))
+    );
+    s.works.open_vote(&work, &2, &HOUR);
+    assert_eq!(s.works.committed(&s.estate), 1_000);
+}
+
+#[test]
+fn two_jobs_cannot_share_the_same_money() {
+    let s = setup(1);
+    let (first, _) = s.voting(600);
+    let second = s.propose();
+    s.quote(second, 500);
+    s.quote(second, 400);
+    assert_eq!(
+        s.works.try_open_vote(&second, &1, &HOUR),
+        Err(Ok(Error::ReserveTooLow))
+    );
+    s.works.open_vote(&second, &2, &HOUR);
+    for work in [first, second] {
+        s.works.vote(&work, &1, &true);
+        s.works.confirm_and_pay(&work);
+    }
+    assert_eq!(s.works.committed(&s.estate), 0);
+    assert_eq!(s.fund.fund(&s.estate).reserve, 0);
+}
+
+#[test]
+fn every_way_out_frees_the_money() {
+    let s = setup(1);
+    let (rejected, _) = s.voting(1_000);
+    s.works.vote(&rejected, &1, &false);
+    assert_eq!(s.works.committed(&s.estate), 0);
+
+    let (expired, _) = s.voting(1_000);
+    s.env.ledger().with_mut(|l| l.timestamp += HOUR);
+    s.works.close_vote(&expired);
+    assert_eq!(s.works.committed(&s.estate), 0);
+
+    let (cancelled, _) = s.voting(1_000);
+    s.works.cancel(&cancelled);
+    assert_eq!(s.works.committed(&s.estate), 0);
+
+    let quoting = s.propose();
+    s.quote(quoting, 1_000);
+    s.works.cancel(&quoting);
+    assert_eq!(s.works.committed(&s.estate), 0);
+}
+
+#[test]
+fn a_contractor_who_becomes_an_officer_is_not_paid() {
+    let s = setup(1);
+    let (work, contractor) = s.voting(600);
     s.works.vote(&work, &1, &true);
-    assert!(s.works.try_confirm_and_pay(&work).is_err());
-    assert_eq!(s.status(work), Status::Approved);
+    s.registry.vote_chair(&s.estate, &1, &contractor);
+    assert_eq!(s.registry.estate(&s.estate).chair, contractor);
+    assert_eq!(
+        s.works.try_confirm_and_pay(&work),
+        Err(Ok(Error::ContractorIsOfficer))
+    );
     assert_eq!(s.token.balance(&contractor), 0);
+}
+
+#[test]
+fn a_new_chair_can_settle_approved_jobs() {
+    let s = setup(1);
+    let (work, contractor) = s.voting(600);
+    s.works.vote(&work, &1, &true);
+    s.registry.vote_chair(&s.estate, &1, &s.owners[0]);
+    s.works.confirm_and_pay(&work);
+    assert_eq!(s.token.balance(&contractor), 600);
+}
+
+#[test]
+fn jobs_are_listed_per_estate_in_pages() {
+    let s = setup(1);
+    let other = s
+        .registry
+        .create_estate(&s.chair, &s.manager, &String::from_str(&s.env, "Elm"));
+    s.registry
+        .add_unit(&other, &String::from_str(&s.env, "B1"), &s.owners[0]);
+    s.registry.seal_units(&other);
+    let title = String::from_str(&s.env, "Job");
+    for estate in [s.estate, other, s.estate, other, s.estate] {
+        s.works.propose(&s.manager, &estate, &title, &s.hash());
+    }
+    let ids = |estate: u64, start: u32, limit: u32| -> Vec<u64> {
+        s.works.works_of(&estate, &start, &limit).iter().collect()
+    };
+    assert_eq!(ids(s.estate, 1, 50), [1, 3, 5]);
+    assert_eq!(ids(s.estate, 0, 2), [1, 3]);
+    assert_eq!(ids(s.estate, 3, u32::MAX), [5]);
+    assert!(ids(s.estate, 4, 10).is_empty());
+    assert!(ids(s.estate, 1, 0).is_empty());
+    assert_eq!(ids(other, 1, 50), [2, 4]);
+    assert_eq!(s.works.works_count_of(&s.estate), 3);
 }
 
 #[test]
