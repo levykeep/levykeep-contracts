@@ -29,4 +29,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --release --target wasm32v1-none --locked
+      - uses: stellar/stellar-cli@v30.0.1
+      - run: stellar contract build --locked --out-dir out
+      - run: sha256sum out/*.wasm
