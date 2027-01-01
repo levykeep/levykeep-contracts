@@ -1,1 +1,257 @@
 #![no_std]
+//! Levykeep registry: which estates exist, who runs them, who owns each unit.
+
+use levykeep_interfaces::{Estate, Unit, TTL_EXTEND_TO, TTL_THRESHOLD};
+use soroban_sdk::{
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, String,
+};
+
+#[cfg(test)]
+mod test;
+
+/// Longest accepted estate name or unit label, in bytes.
+pub const MAX_TEXT_LEN: u32 = 64;
+
+#[contracterror]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum Error {
+    EstateNotFound = 1,
+    UnitNotFound = 2,
+    ChairIsManager = 3,
+    EstateSealed = 4,
+    NoUnits = 5,
+    InvalidText = 6,
+    Overflow = 7,
+}
+
+#[contracttype]
+#[derive(Clone)]
+enum DataKey {
+    NextEstate,
+    Estate(u64),
+    Unit(u64, u32),
+}
+
+#[contractevent]
+pub struct EstateCreated {
+    #[topic]
+    pub estate_id: u64,
+    pub name: String,
+    pub chair: Address,
+    pub manager: Address,
+}
+
+#[contractevent]
+pub struct UnitAdded {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub label: String,
+    pub owner: Address,
+}
+
+#[contractevent]
+pub struct UnitsSealed {
+    #[topic]
+    pub estate_id: u64,
+    pub unit_count: u32,
+}
+
+#[contractevent]
+pub struct UnitTransferred {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub from: Address,
+    pub to: Address,
+}
+
+#[contractevent]
+pub struct ManagerChanged {
+    #[topic]
+    pub estate_id: u64,
+    pub old_manager: Address,
+    pub new_manager: Address,
+}
+
+#[contract]
+pub struct Registry;
+
+#[contractimpl]
+impl Registry {
+    /// Creates an estate and returns its id. Ids start at 1.
+    pub fn create_estate(
+        env: Env,
+        chair: Address,
+        manager: Address,
+        name: String,
+    ) -> Result<u64, Error> {
+        chair.require_auth();
+        if chair == manager {
+            return Err(Error::ChairIsManager);
+        }
+        check_text(&name)?;
+
+        let storage = env.storage().instance();
+        let id: u64 = storage.get(&DataKey::NextEstate).unwrap_or(1);
+        let next = id.checked_add(1).ok_or(Error::Overflow)?;
+        storage.set(&DataKey::NextEstate, &next);
+        storage.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        let estate = Estate {
+            name: name.clone(),
+            chair: chair.clone(),
+            manager: manager.clone(),
+            unit_count: 0,
+            sealed: false,
+        };
+        save(&env, &DataKey::Estate(id), &estate);
+        EstateCreated {
+            estate_id: id,
+            name,
+            chair,
+            manager,
+        }
+        .publish(&env);
+        Ok(id)
+    }
+
+    /// Adds a unit before the estate is sealed. Unit ids start at 1.
+    pub fn add_unit(env: Env, estate_id: u64, label: String, owner: Address) -> Result<u32, Error> {
+        let mut estate = load_estate(&env, estate_id)?;
+        estate.chair.require_auth();
+        if estate.sealed {
+            return Err(Error::EstateSealed);
+        }
+        check_text(&label)?;
+
+        let unit_id = estate.unit_count.checked_add(1).ok_or(Error::Overflow)?;
+        estate.unit_count = unit_id;
+        save(&env, &DataKey::Estate(estate_id), &estate);
+        let unit = Unit {
+            label: label.clone(),
+            owner: owner.clone(),
+        };
+        save(&env, &DataKey::Unit(estate_id, unit_id), &unit);
+        UnitAdded {
+            estate_id,
+            unit_id,
+            label,
+            owner,
+        }
+        .publish(&env);
+        Ok(unit_id)
+    }
+
+    /// Fixes the list of units for good. Votes need a sealed estate, so the
+    /// chair cannot add units later to swing a result.
+    pub fn seal_units(env: Env, estate_id: u64) -> Result<(), Error> {
+        let mut estate = load_estate(&env, estate_id)?;
+        estate.chair.require_auth();
+        if estate.sealed {
+            return Err(Error::EstateSealed);
+        }
+        if estate.unit_count == 0 {
+            return Err(Error::NoUnits);
+        }
+        estate.sealed = true;
+        save(&env, &DataKey::Estate(estate_id), &estate);
+        UnitsSealed {
+            estate_id,
+            unit_count: estate.unit_count,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Hands a unit to a new owner. Only the current owner can do this.
+    pub fn transfer_unit(
+        env: Env,
+        estate_id: u64,
+        unit_id: u32,
+        new_owner: Address,
+    ) -> Result<(), Error> {
+        let mut unit = load_unit(&env, estate_id, unit_id)?;
+        unit.owner.require_auth();
+        let from = unit.owner;
+        unit.owner = new_owner.clone();
+        save(&env, &DataKey::Unit(estate_id, unit_id), &unit);
+        UnitTransferred {
+            estate_id,
+            unit_id,
+            from,
+            to: new_owner,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Replaces the manager. Only the chair can do this.
+    pub fn set_manager(env: Env, estate_id: u64, new_manager: Address) -> Result<(), Error> {
+        let mut estate = load_estate(&env, estate_id)?;
+        estate.chair.require_auth();
+        if estate.chair == new_manager {
+            return Err(Error::ChairIsManager);
+        }
+        let old_manager = estate.manager;
+        estate.manager = new_manager.clone();
+        save(&env, &DataKey::Estate(estate_id), &estate);
+        ManagerChanged {
+            estate_id,
+            old_manager,
+            new_manager,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    pub fn estate(env: Env, estate_id: u64) -> Result<Estate, Error> {
+        load_estate(&env, estate_id)
+    }
+
+    pub fn unit(env: Env, estate_id: u64, unit_id: u32) -> Result<Unit, Error> {
+        load_unit(&env, estate_id, unit_id)
+    }
+
+    /// Number of estates created so far.
+    pub fn estate_count(env: Env) -> u64 {
+        let next: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextEstate)
+            .unwrap_or(1);
+        next - 1
+    }
+}
+
+fn check_text(text: &String) -> Result<(), Error> {
+    if text.is_empty() || text.len() > MAX_TEXT_LEN {
+        return Err(Error::InvalidText);
+    }
+    Ok(())
+}
+
+fn save<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &DataKey, value: &V) {
+    let storage = env.storage().persistent();
+    storage.set(key, value);
+    storage.extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn load_estate(env: &Env, estate_id: u64) -> Result<Estate, Error> {
+    let key = DataKey::Estate(estate_id);
+    let storage = env.storage().persistent();
+    let estate = storage.get(&key).ok_or(Error::EstateNotFound)?;
+    storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    Ok(estate)
+}
+
+fn load_unit(env: &Env, estate_id: u64, unit_id: u32) -> Result<Unit, Error> {
+    let key = DataKey::Unit(estate_id, unit_id);
+    let storage = env.storage().persistent();
+    let unit = storage.get(&key).ok_or(Error::UnitNotFound)?;
+    storage.extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+    Ok(unit)
+}
