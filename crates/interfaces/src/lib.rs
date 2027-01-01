@@ -32,6 +32,17 @@ pub struct Unit {
     pub owner: Address,
 }
 
+/// Balances held for one estate.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Fund {
+    pub token: Address,
+    /// Share of every payment locked in the reserve, in basis points.
+    pub reserve_bps: u32,
+    pub operating: i128,
+    pub reserve: i128,
+}
+
 #[contractclient(name = "RegistryClient")]
 pub trait RegistryInterface {
     fn estate(env: Env, estate_id: u64) -> Estate;
@@ -40,5 +51,6 @@ pub trait RegistryInterface {
 
 #[contractclient(name = "FundClient")]
 pub trait FundInterface {
+    fn fund(env: Env, estate_id: u64) -> Fund;
     fn release_reserve(env: Env, estate_id: u64, to: Address, amount: i128);
 }

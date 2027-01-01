@@ -5,7 +5,7 @@
 //! directly: it only leaves through `release_reserve`, which accepts calls from
 //! the works contract alone.
 
-use levykeep_interfaces::{Estate, RegistryClient, TTL_EXTEND_TO, TTL_THRESHOLD};
+use levykeep_interfaces::{Estate, Fund, RegistryClient, TTL_EXTEND_TO, TTL_THRESHOLD};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, token, Address, BytesN, Env,
 };
@@ -42,17 +42,6 @@ enum DataKey {
     Fund(u64),
     Levy(u64),
     Paid(u64, u32),
-}
-
-/// Balances held for one estate.
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Fund {
-    pub token: Address,
-    /// Share of every payment locked in the reserve, in basis points.
-    pub reserve_bps: u32,
-    pub operating: i128,
-    pub reserve: i128,
 }
 
 /// The charge each unit owes per period.
