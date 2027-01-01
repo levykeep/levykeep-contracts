@@ -52,8 +52,9 @@ collect_levies & LEVIES=$!
 JOB="$(propose "Replace borehole pump")"
 quote "$JOB" plumber1 500000000
 quote "$JOB" plumber2 620000000
-call manager "$WORKS" open_vote --work_id "$JOB" --quote_id 1 --voting_secs 300
 wait "$LEVIES"
+# The reserve must already cover the quote when a vote opens.
+call manager "$WORKS" open_vote --work_id "$JOB" --quote_id 1 --voting_secs 300
 
 step "Owners approve the pump, the chair confirms it and the reserve pays"
 approve_and_pay() {
