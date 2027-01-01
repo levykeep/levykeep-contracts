@@ -160,3 +160,123 @@ fn unknown_ids_are_reported() {
     let id = s.estate();
     assert_eq!(s.client.try_unit(&id, &1), Err(Ok(Error::UnitNotFound)));
 }
+
+/// A sealed estate with one generated owner per unit.
+fn sealed(s: &Setup, units: u32) -> (u64, std::vec::Vec<Address>) {
+    let id = s.estate();
+    let owners: std::vec::Vec<Address> = (0..units).map(|_| Address::generate(&s.env)).collect();
+    for owner in &owners {
+        s.client.add_unit(&id, &s.text("unit"), owner);
+    }
+    s.client.seal_units(&id);
+    (id, owners)
+}
+
+#[test]
+fn a_majority_replaces_the_chair_without_the_old_one() {
+    let s = setup();
+    let (id, owners) = sealed(&s, 3);
+    let next = Address::generate(&s.env);
+    for unit in [1_u32, 2] {
+        assert_eq!(s.client.estate(&id).chair, s.chair);
+        s.client
+            .mock_auths(&[MockAuth {
+                address: &owners[unit as usize - 1],
+                invoke: &MockAuthInvoke {
+                    contract: &s.client.address,
+                    fn_name: "vote_chair",
+                    args: (id, unit, next.clone()).into_val(&s.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .vote_chair(&id, &unit, &next);
+    }
+    assert_eq!(s.client.estate(&id).chair, next);
+    // The term is over, so old ballots are gone.
+    assert_eq!(s.client.chair_vote_of(&id, &1), None);
+}
+
+#[test]
+fn half_the_units_cannot_replace_the_chair() {
+    let s = setup();
+    let (id, _) = sealed(&s, 4);
+    let next = Address::generate(&s.env);
+    s.client.vote_chair(&id, &1, &next);
+    s.client.vote_chair(&id, &2, &next);
+    // Voting again for the same person must not count twice.
+    s.client.vote_chair(&id, &2, &next);
+    assert_eq!(s.client.estate(&id).chair, s.chair);
+}
+
+#[test]
+fn switching_moves_the_vote() {
+    let s = setup();
+    let (id, _) = sealed(&s, 3);
+    let (a, b) = (Address::generate(&s.env), Address::generate(&s.env));
+    s.client.vote_chair(&id, &1, &a);
+    s.client.vote_chair(&id, &1, &b);
+    assert_eq!(s.client.chair_vote_of(&id, &1), Some(b.clone()));
+    s.client.vote_chair(&id, &2, &a);
+    assert_eq!(s.client.estate(&id).chair, s.chair);
+    s.client.vote_chair(&id, &3, &b);
+    assert_eq!(s.client.estate(&id).chair, b);
+}
+
+#[test]
+fn a_sold_unit_still_has_one_chair_vote() {
+    let s = setup();
+    let (id, _) = sealed(&s, 3);
+    let next = Address::generate(&s.env);
+    s.client.vote_chair(&id, &1, &next);
+    s.client.transfer_unit(&id, &1, &Address::generate(&s.env));
+    s.client.vote_chair(&id, &1, &next);
+    assert_eq!(s.client.estate(&id).chair, s.chair);
+}
+
+#[test]
+fn old_ballots_do_not_carry_into_the_next_term() {
+    let s = setup();
+    let (id, _) = sealed(&s, 3);
+    let (a, b) = (Address::generate(&s.env), Address::generate(&s.env));
+    s.client.vote_chair(&id, &1, &b);
+    s.client.vote_chair(&id, &2, &a);
+    s.client.vote_chair(&id, &3, &a);
+    assert_eq!(s.client.estate(&id).chair, a);
+    s.client.vote_chair(&id, &2, &b);
+    assert_eq!(s.client.estate(&id).chair, a);
+}
+
+#[test]
+fn chair_votes_are_refused_when_they_make_no_sense() {
+    let s = setup();
+    let open = s.estate();
+    let owner = Address::generate(&s.env);
+    s.client.add_unit(&open, &s.text("A1"), &owner);
+    assert_eq!(
+        s.client.try_vote_chair(&open, &1, &owner),
+        Err(Ok(Error::EstateNotSealed))
+    );
+    let (id, _) = sealed(&s, 1);
+    assert_eq!(
+        s.client.try_vote_chair(&id, &1, &s.manager),
+        Err(Ok(Error::ChairIsManager))
+    );
+    assert_eq!(
+        s.client.try_vote_chair(&id, &1, &s.chair),
+        Err(Ok(Error::AlreadyChair))
+    );
+    let outsider = Address::generate(&s.env);
+    let result = s
+        .client
+        .mock_auths(&[MockAuth {
+            address: &outsider,
+            invoke: &MockAuthInvoke {
+                contract: &s.client.address,
+                fn_name: "vote_chair",
+                args: (id, 1_u32, outsider.clone()).into_val(&s.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_vote_chair(&id, &1, &outsider);
+    assert!(result.is_err());
+}

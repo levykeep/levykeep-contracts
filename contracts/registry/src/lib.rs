@@ -23,6 +23,8 @@ pub enum Error {
     NoUnits = 5,
     InvalidText = 6,
     Overflow = 7,
+    EstateNotSealed = 8,
+    AlreadyChair = 9,
 }
 
 #[contracttype]
@@ -31,6 +33,12 @@ enum DataKey {
     NextEstate,
     Estate(u64),
     Unit(u64, u32),
+    /// Election number for an estate. Goes up each time the chair changes.
+    Term(u64),
+    /// The candidate a unit backs: estate, term, unit.
+    Ballot(u64, u32, u32),
+    /// Units backing a candidate: estate, term, candidate.
+    Backing(u64, u32, Address),
 }
 
 #[contractevent]
@@ -75,6 +83,23 @@ pub struct ManagerChanged {
     pub estate_id: u64,
     pub old_manager: Address,
     pub new_manager: Address,
+}
+
+#[contractevent]
+pub struct ChairVoteCast {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub candidate: Address,
+}
+
+#[contractevent]
+pub struct ChairChanged {
+    #[topic]
+    pub estate_id: u64,
+    pub old_chair: Address,
+    pub new_chair: Address,
 }
 
 #[contract]
@@ -208,6 +233,79 @@ impl Registry {
         Ok(())
     }
 
+    /// Backs a candidate for chair. The candidate takes over as soon as more than
+    /// half of all units back them. The sitting chair has no say, so owners can
+    /// replace a chair who has left or lost their key.
+    ///
+    /// A unit backs one candidate at a time and can switch until the chair
+    /// changes. Every ballot is then void and a new term starts.
+    pub fn vote_chair(
+        env: Env,
+        estate_id: u64,
+        unit_id: u32,
+        candidate: Address,
+    ) -> Result<(), Error> {
+        let mut estate = load_estate(&env, estate_id)?;
+        load_unit(&env, estate_id, unit_id)?.owner.require_auth();
+        if !estate.sealed {
+            return Err(Error::EstateNotSealed);
+        }
+        if candidate == estate.manager {
+            return Err(Error::ChairIsManager);
+        }
+        if candidate == estate.chair {
+            return Err(Error::AlreadyChair);
+        }
+
+        let term = load_term(&env, estate_id);
+        let ballot = DataKey::Ballot(estate_id, term, unit_id);
+        let previous: Option<Address> = env.storage().persistent().get(&ballot);
+        if let Some(previous) = previous {
+            let units = load_backing(&env, estate_id, term, &previous);
+            save(
+                &env,
+                &DataKey::Backing(estate_id, term, previous),
+                &(units - 1),
+            );
+        }
+        save(&env, &ballot, &candidate);
+        let backing = load_backing(&env, estate_id, term, &candidate) + 1;
+        save(
+            &env,
+            &DataKey::Backing(estate_id, term, candidate.clone()),
+            &backing,
+        );
+        ChairVoteCast {
+            estate_id,
+            unit_id,
+            candidate: candidate.clone(),
+        }
+        .publish(&env);
+
+        if u64::from(backing) * 2 > u64::from(estate.unit_count) {
+            let old_chair = estate.chair;
+            estate.chair = candidate.clone();
+            save(&env, &DataKey::Estate(estate_id), &estate);
+            let next = term.checked_add(1).ok_or(Error::Overflow)?;
+            save(&env, &DataKey::Term(estate_id), &next);
+            ChairChanged {
+                estate_id,
+                old_chair,
+                new_chair: candidate,
+            }
+            .publish(&env);
+        }
+        Ok(())
+    }
+
+    /// The candidate a unit backs in the current term, if any.
+    pub fn chair_vote_of(env: Env, estate_id: u64, unit_id: u32) -> Option<Address> {
+        let term = load_term(&env, estate_id);
+        env.storage()
+            .persistent()
+            .get(&DataKey::Ballot(estate_id, term, unit_id))
+    }
+
     pub fn estate(env: Env, estate_id: u64) -> Result<Estate, Error> {
         load_estate(&env, estate_id)
     }
@@ -238,6 +336,20 @@ fn save<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &DataKey
     let storage = env.storage().persistent();
     storage.set(key, value);
     storage.extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn load_term(env: &Env, estate_id: u64) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Term(estate_id))
+        .unwrap_or(0)
+}
+
+fn load_backing(env: &Env, estate_id: u64, term: u32, candidate: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Backing(estate_id, term, candidate.clone()))
+        .unwrap_or(0)
 }
 
 fn load_estate(env: &Env, estate_id: u64) -> Result<Estate, Error> {
