@@ -1,0 +1,11 @@
+[package]
+name = "levykeep-interfaces"
+description = "Shared types and cross-contract clients for the Levykeep contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+soroban-sdk = { workspace = true }
