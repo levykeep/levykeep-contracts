@@ -22,7 +22,7 @@ Residents pay service charges. Part of each payment goes to an operating balance
 | --- | --- | --- |
 | [`registry`](contracts/registry) | Estates, units and owners | [`CDHPQ6…HXUV`](https://stellar.expert/explorer/testnet/contract/CDHPQ6NSROU5P3I2X7RDRQDXOYFY3ACQFCVXASDKVOW3DV64VNV6HXUV) |
 | [`fund`](contracts/fund) | Charges, the split and both balances | [`CD2WKB…BTJ7`](https://stellar.expert/explorer/testnet/contract/CD2WKBOV24UJMFWI5E6TC7JXQP5N3KOLGO4P7XWN6CIIK2RMDB3LBTJ7) |
-| [`works`](contracts/works) | Quotes, votes and reserve payments | [`CB3TZT…2JFF`](https://stellar.expert/explorer/testnet/contract/CB3TZTFJIGX4KUIEGU6EUSQPWOOEQ7TESCPI733A6G7QIPOSHDXD2JFF) |
+| [`works`](contracts/works) | Quotes, votes, and reserve payments in full or in stages | [`CB3TZT…2JFF`](https://stellar.expert/explorer/testnet/contract/CB3TZTFJIGX4KUIEGU6EUSQPWOOEQ7TESCPI733A6G7QIPOSHDXD2JFF) |
 
 `fund` reads `registry`. `works` reads `registry` and is the only address that `fund` lets release the reserve. None of the contracts can be upgraded.
 

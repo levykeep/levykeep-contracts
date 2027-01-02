@@ -3,6 +3,7 @@
 //!
 //! Quoting -> Voting -> Approved -> Paid, or Rejected / Cancelled on the way.
 //! The manager collects quotes, the owners vote, the chair confirms the job.
+//! A quote can be split into stages, which the chair confirms one at a time.
 
 use levykeep_interfaces::{Estate, FundClient, RegistryClient, TTL_EXTEND_TO, TTL_THRESHOLD};
 use soroban_sdk::{
@@ -17,6 +18,8 @@ mod test;
 pub const MIN_QUOTES: u32 = 2;
 /// Most quotes one job can hold.
 pub const MAX_QUOTES: u32 = 10;
+/// Most stages one quote can be split into.
+pub const MAX_STAGES: u32 = 12;
 /// Longest voting window, in seconds.
 pub const MAX_VOTING_SECS: u64 = 60 * 24 * 60 * 60;
 /// Longest accepted title, in bytes.
@@ -62,6 +65,10 @@ pub enum Error {
     Overflow = 16,
     /// The reserve cannot cover this quote on top of money already promised to other jobs.
     ReserveTooLow = 17,
+    /// A quote needs between one and `MAX_STAGES` stages.
+    InvalidStages = 18,
+    /// This is not the next stage to pay, or the job is paid in stages.
+    WrongStage = 19,
 }
 
 #[contracttype]
@@ -109,6 +116,8 @@ pub struct Work {
     pub no: u32,
     /// Votes are accepted before this time. Zero until voting opens.
     pub deadline: u64,
+    /// Stages of the chosen quote paid so far.
+    pub stages_paid: u32,
 }
 
 #[contracttype]
@@ -116,6 +125,8 @@ pub struct Work {
 pub struct Quote {
     pub contractor: Address,
     pub amount: i128,
+    /// What each stage pays, in order. Adds up to `amount`.
+    pub stages: Vec<i128>,
     /// SHA-256 of the quote document.
     pub document_hash: BytesN<32>,
 }
@@ -172,6 +183,18 @@ pub struct StatusChanged {
     pub status: Status,
 }
 
+/// A stage of a job with more than one stage was paid.
+#[contractevent]
+pub struct StagePaid {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub work_id: u64,
+    /// Counts from 1.
+    pub stage: u32,
+    pub amount: i128,
+}
+
 #[contract]
 pub struct WorksContract;
 
@@ -221,6 +244,7 @@ impl WorksContract {
             yes: 0,
             no: 0,
             deadline: 0,
+            stages_paid: 0,
         };
         save(&env, &DataKey::Work(work_id), &work);
         let position = estate_works(&env, estate_id)
@@ -239,8 +263,9 @@ impl WorksContract {
         Ok(work_id)
     }
 
-    /// Records a contractor's quote. Each contractor can quote once per job, and
-    /// the chair and manager cannot quote at all.
+    /// Records a contractor's quote, paid in full when the job is done. Each
+    /// contractor can quote once per job, and the chair and manager cannot quote
+    /// at all.
     pub fn add_quote(
         env: Env,
         work_id: u64,
@@ -248,12 +273,32 @@ impl WorksContract {
         amount: i128,
         document_hash: BytesN<32>,
     ) -> Result<u32, Error> {
+        let stages = Vec::from_array(&env, [amount]);
+        Self::add_staged_quote(env, work_id, contractor, stages, document_hash)
+    }
+
+    /// Records a quote that is paid in stages, for example a deposit and the
+    /// rest. The quoted amount is the sum of the stages.
+    pub fn add_staged_quote(
+        env: Env,
+        work_id: u64,
+        contractor: Address,
+        stages: Vec<i128>,
+        document_hash: BytesN<32>,
+    ) -> Result<u32, Error> {
         let mut work = load_work(&env, work_id)?;
         let estate = estate(&env, work.estate_id);
         estate.manager.require_auth();
         expect_status(&work, Status::Quoting)?;
-        if amount <= 0 {
-            return Err(Error::InvalidAmount);
+        if stages.is_empty() || stages.len() > MAX_STAGES {
+            return Err(Error::InvalidStages);
+        }
+        let mut amount: i128 = 0;
+        for stage in stages.iter() {
+            if stage <= 0 {
+                return Err(Error::InvalidAmount);
+            }
+            amount = amount.checked_add(stage).ok_or(Error::Overflow)?;
         }
         if contractor == estate.chair || contractor == estate.manager {
             return Err(Error::ContractorIsOfficer);
@@ -273,6 +318,7 @@ impl WorksContract {
         let quote = Quote {
             contractor: contractor.clone(),
             amount,
+            stages,
             document_hash: document_hash.clone(),
         };
         save(&env, &DataKey::Quote(work_id, quote_id), &quote);
@@ -383,23 +429,33 @@ impl WorksContract {
     }
 
     /// Confirms the job is done and pays the chosen contractor from the reserve.
+    /// Refused for quotes with several stages; use `confirm_stage` for those.
     pub fn confirm_and_pay(env: Env, work_id: u64) -> Result<(), Error> {
-        let mut work = load_work(&env, work_id)?;
-        let estate = estate(&env, work.estate_id);
-        estate.chair.require_auth();
+        let work = load_work(&env, work_id)?;
+        let estate = chair_of(&env, &work);
         expect_status(&work, Status::Approved)?;
         let quote = load_quote(&env, work_id, work.chosen_quote)?;
-        // The chair or manager may have changed since this contractor quoted.
-        if quote.contractor == estate.chair || quote.contractor == estate.manager {
-            return Err(Error::ContractorIsOfficer);
+        if quote.stages.len() != 1 {
+            return Err(Error::WrongStage);
         }
-        release(&env, work_id, &work)?;
-        set_status(&env, work_id, &mut work, Status::Paid);
-        fund(&env).release_reserve(&work.estate_id, &quote.contractor, &quote.amount);
-        Ok(())
+        pay_stage(&env, work_id, work, &quote, &estate)
     }
 
-    /// Drops a job that has not been paid, for example when a contractor pulls out.
+    /// Confirms one stage is done and pays it. Stages count from 1 and are paid
+    /// in order. Naming the stage means a repeated call cannot pay the next one.
+    pub fn confirm_stage(env: Env, work_id: u64, stage: u32) -> Result<(), Error> {
+        let work = load_work(&env, work_id)?;
+        let estate = chair_of(&env, &work);
+        expect_status(&work, Status::Approved)?;
+        if stage != work.stages_paid + 1 {
+            return Err(Error::WrongStage);
+        }
+        let quote = load_quote(&env, work_id, work.chosen_quote)?;
+        pay_stage(&env, work_id, work, &quote, &estate)
+    }
+
+    /// Drops a job that is not fully paid, for example when a contractor pulls
+    /// out. Stages already paid stay paid.
     pub fn cancel(env: Env, work_id: u64) -> Result<(), Error> {
         let mut work = load_work(&env, work_id)?;
         estate(&env, work.estate_id).chair.require_auth();
@@ -471,15 +527,63 @@ impl WorksContract {
     }
 }
 
-/// Frees the money set aside for a job. Jobs still collecting quotes hold none.
+/// Loads the job's estate and checks that its chair signed.
+fn chair_of(env: &Env, work: &Work) -> Estate {
+    let estate = estate(env, work.estate_id);
+    estate.chair.require_auth();
+    estate
+}
+
+/// Pays the next stage of an approved job. The last one completes the job.
+fn pay_stage(
+    env: &Env,
+    work_id: u64,
+    mut work: Work,
+    quote: &Quote,
+    estate: &Estate,
+) -> Result<(), Error> {
+    // The chair or manager may have changed since this contractor quoted.
+    if quote.contractor == estate.chair || quote.contractor == estate.manager {
+        return Err(Error::ContractorIsOfficer);
+    }
+    let amount = quote
+        .stages
+        .get(work.stages_paid)
+        .ok_or(Error::WrongStage)?;
+    uncommit(env, work.estate_id, amount);
+    work.stages_paid += 1;
+    if quote.stages.len() > 1 {
+        StagePaid {
+            estate_id: work.estate_id,
+            work_id,
+            stage: work.stages_paid,
+            amount,
+        }
+        .publish(env);
+    }
+    if work.stages_paid == quote.stages.len() {
+        set_status(env, work_id, &mut work, Status::Paid);
+    } else {
+        save(env, &DataKey::Work(work_id), &work);
+    }
+    fund(env).release_reserve(&work.estate_id, &quote.contractor, &amount);
+    Ok(())
+}
+
+/// Frees the money still set aside for a job. Jobs collecting quotes hold none.
 fn release(env: &Env, work_id: u64, work: &Work) -> Result<(), Error> {
     if work.chosen_quote == 0 {
         return Ok(());
     }
     let quote = load_quote(env, work_id, work.chosen_quote)?;
-    let left = load_committed(env, work.estate_id) - quote.amount;
-    save(env, &DataKey::Committed(work.estate_id), &left);
+    let unpaid = quote.stages.iter().skip(work.stages_paid as usize).sum();
+    uncommit(env, work.estate_id, unpaid);
     Ok(())
+}
+
+fn uncommit(env: &Env, estate_id: u64, amount: i128) {
+    let left = load_committed(env, estate_id) - amount;
+    save(env, &DataKey::Committed(estate_id), &left);
 }
 
 fn load_committed(env: &Env, estate_id: u64) -> i128 {

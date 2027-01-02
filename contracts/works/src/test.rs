@@ -94,6 +94,20 @@ impl Setup {
         self.works.open_vote(&work, &1, &HOUR);
         (work, contractor)
     }
+    fn stages(&self, amounts: &[i128]) -> soroban_sdk::Vec<i128> {
+        soroban_sdk::Vec::from_slice(&self.env, amounts)
+    }
+    /// An approved job paid in stages. Needs a setup with one unit.
+    fn approved_in_stages(&self, amounts: &[i128]) -> (u64, Address) {
+        let work = self.propose();
+        let contractor = Address::generate(&self.env);
+        self.works
+            .add_staged_quote(&work, &contractor, &self.stages(amounts), &self.hash());
+        self.quote(work, 900);
+        self.works.open_vote(&work, &1, &HOUR);
+        self.works.vote(&work, &1, &true);
+        (work, contractor)
+    }
     fn status(&self, work: u64) -> Status {
         self.works.work(&work).status
     }
@@ -412,4 +426,164 @@ fn chair_cancels_an_approved_job() {
         s.works.try_confirm_and_pay(&work),
         Err(Ok(Error::WrongStatus))
     );
+}
+
+#[test]
+fn stages_are_confirmed_one_at_a_time() {
+    let s = setup(1);
+    let (work, contractor) = s.approved_in_stages(&[200, 300, 100]);
+    assert_eq!(s.works.quote(&work, &1).amount, 600);
+    assert_eq!(s.works.committed(&s.estate), 600);
+
+    for (stage, paid, status) in [
+        (1, 200, Status::Approved),
+        (2, 500, Status::Approved),
+        (3, 600, Status::Paid),
+    ] {
+        s.works.confirm_stage(&work, &stage);
+        assert_eq!(s.token.balance(&contractor), paid);
+        assert_eq!(s.works.committed(&s.estate), 600 - paid);
+        assert_eq!(s.fund.fund(&s.estate).reserve, 1_000 - paid);
+        assert_eq!(s.works.work(&work).stages_paid, stage);
+        assert_eq!(s.status(work), status);
+    }
+    assert_eq!(
+        s.works.try_confirm_stage(&work, &4),
+        Err(Ok(Error::WrongStatus))
+    );
+    assert_eq!(s.works.try_cancel(&work), Err(Ok(Error::WrongStatus)));
+}
+
+#[test]
+fn a_repeated_or_skipped_stage_pays_nothing() {
+    let s = setup(1);
+    let (work, contractor) = s.approved_in_stages(&[200, 300, 100]);
+    s.works.confirm_stage(&work, &1);
+    for stage in [0, 1, 3, u32::MAX] {
+        assert_eq!(
+            s.works.try_confirm_stage(&work, &stage),
+            Err(Ok(Error::WrongStage))
+        );
+    }
+    // The old call does not say which stage it means.
+    assert_eq!(
+        s.works.try_confirm_and_pay(&work),
+        Err(Ok(Error::WrongStage))
+    );
+    assert_eq!(s.token.balance(&contractor), 200);
+    assert_eq!(s.works.committed(&s.estate), 400);
+}
+
+#[test]
+fn only_the_chair_confirms_a_stage() {
+    let s = setup(1);
+    let (work, contractor) = s.approved_in_stages(&[200, 300]);
+    let confirm = |signer: &Address| {
+        s.works
+            .mock_auths(&[MockAuth {
+                address: signer,
+                invoke: &MockAuthInvoke {
+                    contract: &s.works.address,
+                    fn_name: "confirm_stage",
+                    args: (work, 1_u32).into_val(&s.env),
+                    sub_invokes: &[],
+                },
+            }])
+            .try_confirm_stage(&work, &1)
+            .is_ok()
+    };
+    assert!(!confirm(&s.manager));
+    assert!(!confirm(&contractor));
+    assert!(!confirm(&s.owners[0]));
+    assert!(confirm(&s.chair));
+}
+
+#[test]
+fn stages_wait_for_the_owners() {
+    let s = setup(1);
+    let work = s.propose();
+    let contractor = Address::generate(&s.env);
+    s.works
+        .add_staged_quote(&work, &contractor, &s.stages(&[200, 300]), &s.hash());
+    s.quote(work, 900);
+    assert_eq!(
+        s.works.try_confirm_stage(&work, &1),
+        Err(Ok(Error::WrongStatus))
+    );
+    s.works.open_vote(&work, &1, &HOUR);
+    assert_eq!(
+        s.works.try_confirm_stage(&work, &1),
+        Err(Ok(Error::WrongStatus))
+    );
+}
+
+#[test]
+fn cancelling_stops_the_remaining_stages_only() {
+    let s = setup(1);
+    let (work, contractor) = s.approved_in_stages(&[200, 300, 100]);
+    s.works.confirm_stage(&work, &1);
+    s.works.cancel(&work);
+    assert_eq!(s.status(work), Status::Cancelled);
+    assert_eq!(
+        s.works.try_confirm_stage(&work, &2),
+        Err(Ok(Error::WrongStatus))
+    );
+    assert_eq!(s.token.balance(&contractor), 200);
+    assert_eq!(s.works.work(&work).stages_paid, 1);
+    // The 400 that was not paid is free again for other jobs.
+    assert_eq!(s.works.committed(&s.estate), 0);
+    let (next, _) = s.voting(800);
+    assert_eq!(s.status(next), Status::Voting);
+}
+
+#[test]
+fn a_contractor_who_becomes_an_officer_gets_no_further_stages() {
+    let s = setup(1);
+    let (work, contractor) = s.approved_in_stages(&[200, 300]);
+    s.works.confirm_stage(&work, &1);
+    s.registry.set_manager(&s.estate, &contractor);
+    assert_eq!(
+        s.works.try_confirm_stage(&work, &2),
+        Err(Ok(Error::ContractorIsOfficer))
+    );
+    assert_eq!(s.token.balance(&contractor), 200);
+}
+
+#[test]
+fn a_single_stage_is_an_ordinary_quote() {
+    let s = setup(1);
+    let (plain, _) = s.voting(100);
+    assert_eq!(s.works.quote(&plain, &1).stages, s.stages(&[100]));
+    s.works.vote(&plain, &1, &true);
+    s.works.confirm_stage(&plain, &1);
+    assert_eq!(s.status(plain), Status::Paid);
+
+    let (staged, contractor) = s.approved_in_stages(&[100]);
+    s.works.confirm_and_pay(&staged);
+    assert_eq!(s.status(staged), Status::Paid);
+    assert_eq!(s.token.balance(&contractor), 100);
+}
+
+#[test]
+fn stages_must_be_positive_and_few() {
+    let s = setup(1);
+    let work = s.propose();
+    let contractor = Address::generate(&s.env);
+    let most = [1_i128; MAX_STAGES as usize];
+    let too_many = [1_i128; MAX_STAGES as usize + 1];
+    for (amounts, error) in [
+        (&[][..], Error::InvalidStages),
+        (&too_many[..], Error::InvalidStages),
+        (&[100, 0][..], Error::InvalidAmount),
+        (&[100, -50][..], Error::InvalidAmount),
+        (&[i128::MAX, 1][..], Error::Overflow),
+    ] {
+        assert_eq!(
+            s.works
+                .try_add_staged_quote(&work, &contractor, &s.stages(amounts), &s.hash()),
+            Err(Ok(error))
+        );
+    }
+    s.works
+        .add_staged_quote(&work, &contractor, &s.stages(&most), &s.hash());
 }
