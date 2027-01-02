@@ -55,7 +55,7 @@ enum DataKey {
     Paid(u64, u32),
 }
 
-/// The charge each unit owes per period.
+/// The standard charge per period. Each unit owes its weight's share of it.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Levy {
@@ -63,7 +63,7 @@ pub struct Levy {
     pub period: u64,
     /// When `amount` first falls due. It falls due again every `period` seconds.
     pub start: u64,
-    /// What each unit was charged under earlier levies.
+    /// What a unit with full weight was charged under earlier levies.
     pub accrued: i128,
 }
 
@@ -195,7 +195,7 @@ impl FundContract {
         Ok(())
     }
 
-    /// Sets what each unit owes per period. The first levy is due at once. A
+    /// Sets the standard charge per period. The first levy is due at once. A
     /// change takes effect at the next due date, so no period is billed twice.
     pub fn set_levy(env: Env, estate_id: u64, amount: i128, period: u64) -> Result<(), Error> {
         estate(&env, estate_id).chair.require_auth();
@@ -351,10 +351,13 @@ impl FundContract {
     }
 
     /// What a unit owes now. Negative when it has paid ahead.
+    ///
+    /// The unit's weight applies to everything charged so far and is rounded up
+    /// once, so the total is never off by one smallest unit or more.
     pub fn balance_due(env: Env, estate_id: u64, unit_id: u32) -> Result<i128, Error> {
-        registry(&env).unit(&estate_id, &unit_id);
+        let weight = registry(&env).unit(&estate_id, &unit_id).weight;
         let total = match load_levy(&env, estate_id) {
-            Some(levy) => charged(&levy, env.ledger().timestamp())?,
+            Some(levy) => weighted(charged(&levy, env.ledger().timestamp())?, weight)?,
             None => 0,
         };
         Ok(total - load_paid(&env, estate_id, unit_id))
@@ -374,12 +377,20 @@ fn periods_billed(levy: &Levy, now: u64) -> u64 {
     }
 }
 
-/// Total charged to each unit up to `now`.
+/// Total charged to a unit with full weight up to `now`.
 fn charged(levy: &Levy, now: u64) -> Result<i128, Error> {
     levy.amount
         .checked_mul(i128::from(periods_billed(levy, now)))
         .and_then(|n| n.checked_add(levy.accrued))
         .ok_or(Error::Overflow)
+}
+
+/// A unit's share of a standard charge, rounded up.
+fn weighted(charge: i128, weight: u32) -> Result<i128, Error> {
+    let weight = i128::from(weight);
+    let whole = (charge / BPS).checked_mul(weight).ok_or(Error::Overflow)?;
+    let rest = (charge % BPS * weight + BPS - 1) / BPS;
+    add(whole, rest)
 }
 
 fn add(a: i128, b: i128) -> Result<i128, Error> {
