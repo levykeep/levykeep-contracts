@@ -34,7 +34,7 @@ fn setup(units: usize) -> Setup {
     let manager = Address::generate(&env);
     let owners: Vec<Address> = (0..units).map(|_| Address::generate(&env)).collect();
 
-    let registry = RegistryTestClient::new(&env, &env.register(Registry, ()));
+    let registry = RegistryTestClient::new(&env, &env.register(Registry, (HOUR,)));
     let estate = registry.create_estate(&chair, &manager, &String::from_str(&env, "Palm Court"));
     for owner in &owners {
         registry.add_unit(&estate, &String::from_str(&env, "unit"), owner);
