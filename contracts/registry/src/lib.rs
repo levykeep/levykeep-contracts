@@ -11,6 +11,8 @@ mod test;
 
 /// Longest accepted estate name or unit label, in bytes.
 pub const MAX_TEXT_LEN: u32 = 64;
+/// Waiting period for a recovery when the deployment does not set one.
+const DEFAULT_RECOVERY_SECS: u64 = 30 * 24 * 60 * 60;
 
 #[contracterror]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +36,16 @@ pub enum Error {
     EstateNotSealed = 8,
     /// The candidate is already the chair.
     AlreadyChair = 9,
+    /// The account already owns the unit.
+    AlreadyOwner = 10,
+    /// The estate already has a recovery under way.
+    RecoveryPending = 11,
+    /// The estate has no recovery under way.
+    NoRecovery = 12,
+    /// The waiting period is not over yet.
+    RecoveryTooEarly = 13,
+    /// Only the unit's owner or the chair can stop a recovery.
+    CannotStopRecovery = 14,
 }
 
 #[contracttype]
@@ -48,6 +60,19 @@ enum DataKey {
     Ballot(u64, u32, u32),
     /// Units backing a candidate: estate, term, candidate.
     Backing(u64, u32, Address),
+    RecoverySecs,
+    /// The recovery under way in an estate.
+    Recovery(u64),
+}
+
+/// A request to move a unit whose owner has lost their key.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Recovery {
+    pub unit_id: u32,
+    pub new_owner: Address,
+    /// The new owner can complete the recovery from this time on.
+    pub ready_at: u64,
 }
 
 #[contractevent]
@@ -87,6 +112,35 @@ pub struct UnitTransferred {
 }
 
 #[contractevent]
+pub struct RecoveryRequested {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub new_owner: Address,
+    pub ready_at: u64,
+}
+
+#[contractevent]
+pub struct RecoveryStopped {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub by: Address,
+}
+
+#[contractevent]
+pub struct UnitRecovered {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub from: Address,
+    pub to: Address,
+}
+
+#[contractevent]
 pub struct ManagerChanged {
     #[topic]
     pub estate_id: u64,
@@ -116,6 +170,13 @@ pub struct Registry;
 
 #[contractimpl]
 impl Registry {
+    /// `recovery_secs` is how long an owner has to stop a recovery.
+    pub fn __constructor(env: Env, recovery_secs: u64) {
+        let storage = env.storage().instance();
+        storage.set(&DataKey::RecoverySecs, &recovery_secs);
+        storage.extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+    }
+
     /// Creates an estate and returns its id. Ids start at 1.
     pub fn create_estate(
         env: Env,
@@ -201,7 +262,8 @@ impl Registry {
         Ok(())
     }
 
-    /// Hands a unit to a new owner. Only the current owner can do this.
+    /// Hands a unit to a new owner. Only the current owner can do this. It stops
+    /// a recovery of the unit, because the owner's key clearly works.
     pub fn transfer_unit(
         env: Env,
         estate_id: u64,
@@ -211,6 +273,9 @@ impl Registry {
         let mut unit = load_unit(&env, estate_id, unit_id)?;
         unit.owner.require_auth();
         let from = unit.owner;
+        if load_recovery(&env, estate_id).is_some_and(|r| r.unit_id == unit_id) {
+            end_recovery(&env, estate_id, unit_id, from.clone());
+        }
         unit.owner = new_owner.clone();
         save(&env, &DataKey::Unit(estate_id, unit_id), &unit);
         UnitTransferred {
@@ -221,6 +286,97 @@ impl Registry {
         }
         .publish(&env);
         Ok(())
+    }
+
+    /// Asks to move a unit whose owner has lost their key. Only the chair can do
+    /// this, and nothing moves until the waiting period is over and the new owner
+    /// signs.
+    ///
+    /// An estate has one recovery at a time, so a dishonest chair cannot take
+    /// over many units at once.
+    pub fn request_recovery(
+        env: Env,
+        estate_id: u64,
+        unit_id: u32,
+        new_owner: Address,
+    ) -> Result<(), Error> {
+        load_estate(&env, estate_id)?.chair.require_auth();
+        if load_unit(&env, estate_id, unit_id)?.owner == new_owner {
+            return Err(Error::AlreadyOwner);
+        }
+        if load_recovery(&env, estate_id).is_some() {
+            return Err(Error::RecoveryPending);
+        }
+        let ready_at = env
+            .ledger()
+            .timestamp()
+            .checked_add(Self::recovery_secs(env.clone()))
+            .ok_or(Error::Overflow)?;
+        let recovery = Recovery {
+            unit_id,
+            new_owner: new_owner.clone(),
+            ready_at,
+        };
+        save(&env, &DataKey::Recovery(estate_id), &recovery);
+        RecoveryRequested {
+            estate_id,
+            unit_id,
+            new_owner,
+            ready_at,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Stops the recovery under way. The unit's owner can do this at any time
+    /// before it completes, and so can the chair.
+    pub fn stop_recovery(env: Env, estate_id: u64, caller: Address) -> Result<(), Error> {
+        caller.require_auth();
+        let recovery = load_recovery(&env, estate_id).ok_or(Error::NoRecovery)?;
+        let unit = load_unit(&env, estate_id, recovery.unit_id)?;
+        if caller != unit.owner && caller != load_estate(&env, estate_id)?.chair {
+            return Err(Error::CannotStopRecovery);
+        }
+        end_recovery(&env, estate_id, recovery.unit_id, caller);
+        Ok(())
+    }
+
+    /// Moves the unit once the waiting period is over. The new owner signs, which
+    /// proves that the new key works.
+    pub fn complete_recovery(env: Env, estate_id: u64) -> Result<(), Error> {
+        let recovery = load_recovery(&env, estate_id).ok_or(Error::NoRecovery)?;
+        recovery.new_owner.require_auth();
+        if env.ledger().timestamp() < recovery.ready_at {
+            return Err(Error::RecoveryTooEarly);
+        }
+        let unit_id = recovery.unit_id;
+        let mut unit = load_unit(&env, estate_id, unit_id)?;
+        let from = unit.owner;
+        unit.owner = recovery.new_owner.clone();
+        save(&env, &DataKey::Unit(estate_id, unit_id), &unit);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Recovery(estate_id));
+        UnitRecovered {
+            estate_id,
+            unit_id,
+            from,
+            to: recovery.new_owner,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// The recovery under way in an estate, if any.
+    pub fn recovery_of(env: Env, estate_id: u64) -> Option<Recovery> {
+        load_recovery(&env, estate_id)
+    }
+
+    pub fn recovery_secs(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::RecoverySecs)
+            .unwrap_or(DEFAULT_RECOVERY_SECS)
     }
 
     /// Replaces the manager. Only the chair can do this.
@@ -345,6 +501,24 @@ fn save<V: soroban_sdk::IntoVal<Env, soroban_sdk::Val>>(env: &Env, key: &DataKey
     let storage = env.storage().persistent();
     storage.set(key, value);
     storage.extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn load_recovery(env: &Env, estate_id: u64) -> Option<Recovery> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Recovery(estate_id))
+}
+
+fn end_recovery(env: &Env, estate_id: u64, unit_id: u32, by: Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Recovery(estate_id));
+    RecoveryStopped {
+        estate_id,
+        unit_id,
+        by,
+    }
+    .publish(env);
 }
 
 fn load_term(env: &Env, estate_id: u64) -> u32 {

@@ -32,7 +32,7 @@ fn setup() -> Setup {
     let owner = Address::generate(&env);
     let works = Address::generate(&env);
 
-    let registry = RegistryTestClient::new(&env, &env.register(Registry, ()));
+    let registry = RegistryTestClient::new(&env, &env.register(Registry, (MONTH,)));
     let estate = registry.create_estate(&chair, &manager, &String::from_str(&env, "Palm Court"));
     registry.add_unit(&estate, &String::from_str(&env, "A1"), &owner);
     registry.seal_units(&estate);
