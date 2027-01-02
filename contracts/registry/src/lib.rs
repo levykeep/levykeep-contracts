@@ -1,7 +1,7 @@
 #![no_std]
 //! Levykeep registry: which estates exist, who runs them, who owns each unit.
 
-use levykeep_interfaces::{Estate, Unit, TTL_EXTEND_TO, TTL_THRESHOLD};
+use levykeep_interfaces::{Estate, Unit, FULL_WEIGHT, TTL_EXTEND_TO, TTL_THRESHOLD};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, Address, Env, String,
 };
@@ -11,6 +11,8 @@ mod test;
 
 /// Longest accepted estate name or unit label, in bytes.
 pub const MAX_TEXT_LEN: u32 = 64;
+/// Largest weight a unit can have: a hundred times the standard charge.
+pub const MAX_WEIGHT: u32 = 100 * FULL_WEIGHT;
 /// Waiting period for a recovery when the deployment does not set one.
 const DEFAULT_RECOVERY_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -46,6 +48,8 @@ pub enum Error {
     RecoveryTooEarly = 13,
     /// Only the unit's owner or the chair can stop a recovery.
     CannotStopRecovery = 14,
+    /// A weight must be between 1 and `MAX_WEIGHT` basis points.
+    InvalidWeight = 15,
 }
 
 #[contracttype]
@@ -92,6 +96,15 @@ pub struct UnitAdded {
     pub unit_id: u32,
     pub label: String,
     pub owner: Address,
+}
+
+#[contractevent]
+pub struct WeightSet {
+    #[topic]
+    pub estate_id: u64,
+    #[topic]
+    pub unit_id: u32,
+    pub weight: u32,
 }
 
 #[contractevent]
@@ -214,7 +227,8 @@ impl Registry {
         Ok(id)
     }
 
-    /// Adds a unit before the estate is sealed. Unit ids start at 1.
+    /// Adds a unit before the estate is sealed. Unit ids start at 1. The unit pays
+    /// the standard charge unless `set_weight` changes that.
     pub fn add_unit(env: Env, estate_id: u64, label: String, owner: Address) -> Result<u32, Error> {
         let mut estate = load_estate(&env, estate_id)?;
         estate.chair.require_auth();
@@ -229,6 +243,7 @@ impl Registry {
         let unit = Unit {
             label: label.clone(),
             owner: owner.clone(),
+            weight: FULL_WEIGHT,
         };
         save(&env, &DataKey::Unit(estate_id, unit_id), &unit);
         UnitAdded {
@@ -241,7 +256,31 @@ impl Registry {
         Ok(unit_id)
     }
 
-    /// Fixes the list of units for good. Votes need a sealed estate, so the
+    /// Sets how much of the standard charge a unit pays, in basis points, for
+    /// example by floor area. Fixed once the estate is sealed, so nobody can be
+    /// singled out later. Weights do not affect votes.
+    pub fn set_weight(env: Env, estate_id: u64, unit_id: u32, weight: u32) -> Result<(), Error> {
+        let estate = load_estate(&env, estate_id)?;
+        estate.chair.require_auth();
+        if estate.sealed {
+            return Err(Error::EstateSealed);
+        }
+        if weight == 0 || weight > MAX_WEIGHT {
+            return Err(Error::InvalidWeight);
+        }
+        let mut unit = load_unit(&env, estate_id, unit_id)?;
+        unit.weight = weight;
+        save(&env, &DataKey::Unit(estate_id, unit_id), &unit);
+        WeightSet {
+            estate_id,
+            unit_id,
+            weight,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Fixes the units and their weights for good. Votes need a sealed estate, so the
     /// chair cannot add units later to swing a result.
     pub fn seal_units(env: Env, estate_id: u64) -> Result<(), Error> {
         let mut estate = load_estate(&env, estate_id)?;
