@@ -516,3 +516,75 @@ fn every_recovery_step_emits_an_event() {
     s.client.complete_recovery(&id);
     assert_eq!(s.env.events().all(), [recovered.to_xdr(&s.env, contract)]);
 }
+
+#[test]
+fn the_chair_sets_weights_before_sealing() {
+    let s = setup();
+    let id = s.estate();
+    let owner = Address::generate(&s.env);
+    s.client.add_unit(&id, &s.text("Studio"), &owner);
+    s.client.add_unit(&id, &s.text("Penthouse"), &owner);
+    assert_eq!(s.client.unit(&id, &1).weight, FULL_WEIGHT);
+    for signer in [&s.manager, &owner] {
+        assert!(!s.signed(signer, "set_weight", (id, 2_u32, 25_000_u32)));
+    }
+    assert!(s.signed(&s.chair, "set_weight", (id, 2_u32, 25_000_u32)));
+    assert_eq!(s.client.unit(&id, &1).weight, FULL_WEIGHT);
+    assert_eq!(s.client.unit(&id, &2).weight, 25_000);
+
+    for bad in [0, MAX_WEIGHT + 1] {
+        assert_eq!(
+            s.client.try_set_weight(&id, &1, &bad),
+            Err(Ok(Error::InvalidWeight))
+        );
+    }
+    assert_eq!(
+        s.client.try_set_weight(&id, &3, &1),
+        Err(Ok(Error::UnitNotFound))
+    );
+    s.client.seal_units(&id);
+    assert_eq!(
+        s.client.try_set_weight(&id, &2, &1),
+        Err(Ok(Error::EstateSealed))
+    );
+}
+
+#[test]
+fn a_weight_stays_with_the_unit_and_does_not_add_votes() {
+    let s = setup();
+    let id = s.estate();
+    for _ in 0..3 {
+        s.client
+            .add_unit(&id, &s.text("unit"), &Address::generate(&s.env));
+    }
+    s.client.set_weight(&id, &1, &MAX_WEIGHT);
+    s.client.seal_units(&id);
+    let new = Address::generate(&s.env);
+    s.client.transfer_unit(&id, &1, &new);
+    assert_eq!(s.client.unit(&id, &1).weight, MAX_WEIGHT);
+    s.client
+        .request_recovery(&id, &1, &Address::generate(&s.env));
+    s.wait(WAIT);
+    s.client.complete_recovery(&id);
+    assert_eq!(s.client.unit(&id, &1).weight, MAX_WEIGHT);
+    s.client.vote_chair(&id, &1, &new);
+    assert_eq!(s.client.estate(&id).chair, s.chair);
+}
+
+#[test]
+fn setting_a_weight_emits_an_event() {
+    let s = setup();
+    let id = s.estate();
+    s.client
+        .add_unit(&id, &s.text("A1"), &Address::generate(&s.env));
+    s.client.set_weight(&id, &1, &15_000);
+    let set = WeightSet {
+        estate_id: id,
+        unit_id: 1,
+        weight: 15_000,
+    };
+    assert_eq!(
+        s.env.events().all(),
+        [set.to_xdr(&s.env, &s.client.address)]
+    );
+}
