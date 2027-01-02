@@ -17,3 +17,4 @@ levykeep-interfaces = { workspace = true }
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 levykeep-registry = { workspace = true }
+proptest = { workspace = true }
