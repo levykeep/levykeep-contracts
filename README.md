@@ -20,9 +20,9 @@ Residents pay service charges. Part of each payment goes to an operating balance
 
 | Contract | Owns | Testnet address |
 | --- | --- | --- |
-| [`registry`](contracts/registry) | Estates, units and their share of the charge, owners, and recovery of units with lost keys | [`CDHPQ6…HXUV`](https://stellar.expert/explorer/testnet/contract/CDHPQ6NSROU5P3I2X7RDRQDXOYFY3ACQFCVXASDKVOW3DV64VNV6HXUV) |
-| [`fund`](contracts/fund) | Charges, the split and both balances | [`CD2WKB…BTJ7`](https://stellar.expert/explorer/testnet/contract/CD2WKBOV24UJMFWI5E6TC7JXQP5N3KOLGO4P7XWN6CIIK2RMDB3LBTJ7) |
-| [`works`](contracts/works) | Quotes, votes, and reserve payments in full or in stages | [`CB3TZT…2JFF`](https://stellar.expert/explorer/testnet/contract/CB3TZTFJIGX4KUIEGU6EUSQPWOOEQ7TESCPI733A6G7QIPOSHDXD2JFF) |
+| [`registry`](contracts/registry) | Estates, units and their share of the charge, owners, and recovery of units with lost keys | [`CDJVEF…2BIC`](https://stellar.expert/explorer/testnet/contract/CDJVEF7DUAK4ACGMGDG3WSXKISA5PQYWV5BB5TLO3EGLGEGPJ3VU2BIC) |
+| [`fund`](contracts/fund) | Charges, the split and both balances | [`CCSPFI…J5EH`](https://stellar.expert/explorer/testnet/contract/CCSPFI527FX3SLKLWU6B2FEQB72QCSAOSEAVAJWFEEGMCS4BIQSGJ5EH) |
+| [`works`](contracts/works) | Quotes, votes, and reserve payments in full or in stages | [`CA47KI…M5CG`](https://stellar.expert/explorer/testnet/contract/CA47KIN3WPW3CYZFNIP3TCARL4KOPDLR6PGMVE7KGFDCMFWKPYRVM5CG) |
 
 `fund` reads `registry`. `works` reads `registry` and is the only address that `fund` lets release the reserve. None of the contracts can be upgraded.
 
