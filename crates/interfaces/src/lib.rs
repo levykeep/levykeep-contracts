@@ -10,6 +10,9 @@ pub const TTL_EXTEND_TO: u32 = 90 * DAY_IN_LEDGERS;
 /// Entries are only extended once their lifetime falls below this.
 pub const TTL_THRESHOLD: u32 = 60 * DAY_IN_LEDGERS;
 
+/// The weight of a unit that pays the standard charge, in basis points.
+pub const FULL_WEIGHT: u32 = 10_000;
+
 /// A housing estate or condominium.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,6 +33,8 @@ pub struct Estate {
 pub struct Unit {
     pub label: String,
     pub owner: Address,
+    /// Share of the standard charge this unit pays, in basis points.
+    pub weight: u32,
 }
 
 /// Balances held for one estate.

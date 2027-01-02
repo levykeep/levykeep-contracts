@@ -10,20 +10,23 @@ use soroban_sdk::{
 
 const MONTH: u64 = 30 * 24 * 60 * 60;
 
-struct Setup {
-    env: Env,
-    fund: FundContractClient<'static>,
+pub(crate) struct Setup {
+    pub env: Env,
+    pub fund: FundContractClient<'static>,
     registry: RegistryTestClient<'static>,
-    token: TokenClient<'static>,
+    pub token: TokenClient<'static>,
     chair: Address,
     manager: Address,
-    owner: Address,
+    pub owner: Address,
     works: Address,
-    estate: u64,
+    pub estate: u64,
 }
 
 fn setup() -> Setup {
-    let env = Env::default();
+    setup_in(Env::default())
+}
+
+pub(crate) fn setup_in(env: Env) -> Setup {
     env.mock_all_auths();
     env.ledger().set_timestamp(1_000_000);
     let admin = Address::generate(&env);
@@ -32,7 +35,7 @@ fn setup() -> Setup {
     let owner = Address::generate(&env);
     let works = Address::generate(&env);
 
-    let registry = RegistryTestClient::new(&env, &env.register(Registry, ()));
+    let registry = RegistryTestClient::new(&env, &env.register(Registry, (MONTH,)));
     let estate = registry.create_estate(&chair, &manager, &String::from_str(&env, "Palm Court"));
     registry.add_unit(&estate, &String::from_str(&env, "A1"), &owner);
     registry.seal_units(&estate);
@@ -58,7 +61,7 @@ fn setup() -> Setup {
     }
 }
 
-fn hash(env: &Env) -> BytesN<32> {
+pub(crate) fn hash(env: &Env) -> BytesN<32> {
     BytesN::from_array(env, &[7; 32])
 }
 
@@ -223,4 +226,75 @@ fn estates_do_not_share_balances() {
             .try_spend_operating(&id, &s.manager, &1, &hash(&s.env)),
         Err(Ok(Error::InsufficientOperating))
     );
+}
+
+/// A sealed estate with a fund and one unit for each weight.
+fn weighted_estate(s: &Setup, weights: &[u32]) -> u64 {
+    let id = s
+        .registry
+        .create_estate(&s.chair, &s.manager, &String::from_str(&s.env, "Elm"));
+    for weight in weights {
+        let unit = s
+            .registry
+            .add_unit(&id, &String::from_str(&s.env, "unit"), &s.owner);
+        s.registry.set_weight(&id, &unit, weight);
+    }
+    s.registry.seal_units(&id);
+    s.fund.open_fund(&id, &s.token.address, &2_000);
+    id
+}
+
+#[test]
+fn units_owe_their_share_of_the_charge() {
+    let s = setup();
+    let id = weighted_estate(&s, &[5_000, 10_000, 25_000]);
+    let due = || [1, 2, 3].map(|unit| s.fund.balance_due(&id, &unit));
+    assert_eq!(due(), [0, 0, 0]);
+    s.fund.set_levy(&id, &100, &MONTH);
+    assert_eq!(due(), [50, 100, 250]);
+    s.env.ledger().with_mut(|l| l.timestamp += MONTH);
+    assert_eq!(due(), [100, 200, 500]);
+    s.fund.pay(&s.owner, &id, &3, &600);
+    assert_eq!(due(), [100, 200, -100]);
+}
+
+#[test]
+fn changing_the_levy_never_bills_a_weighted_period_twice() {
+    let s = setup();
+    let id = weighted_estate(&s, &[5_000, 15_000]);
+    let due = || [1, 2].map(|unit| s.fund.balance_due(&id, &unit));
+    s.fund.set_levy(&id, &100, &MONTH);
+    s.env.ledger().with_mut(|l| l.timestamp += MONTH + 5);
+    assert_eq!(due(), [100, 300]);
+    s.fund.set_levy(&id, &300, &MONTH);
+    s.fund.set_levy(&id, &500, &MONTH);
+    assert_eq!(due(), [100, 300]);
+    s.env.ledger().with_mut(|l| l.timestamp += MONTH - 5);
+    assert_eq!(due(), [350, 1_050]);
+}
+
+#[test]
+fn rounding_does_not_build_up_over_time() {
+    let s = setup();
+    // A third of a charge of 1 rounds up, but only once for the whole total.
+    let id = weighted_estate(&s, &[3_333]);
+    s.fund.set_levy(&id, &1, &MONTH);
+    assert_eq!(s.fund.balance_due(&id, &1), 1);
+    s.env.ledger().with_mut(|l| l.timestamp += MONTH * 9_999);
+    assert_eq!(s.fund.balance_due(&id, &1), 3_333);
+}
+
+#[test]
+fn weighted_charges_round_up_by_less_than_one() {
+    for charge in [0_i128, 1, 9_999, 10_000, 10_001, 123_456_789] {
+        for weight in [1_u32, 3_333, 9_999, 10_000, 10_001, 1_000_000] {
+            let exact = charge * i128::from(weight);
+            let owed = weighted(charge, weight).unwrap() * BPS;
+            assert!(owed >= exact && owed < exact + BPS, "{charge} at {weight}");
+        }
+        assert_eq!(weighted(charge, 10_000), Ok(charge));
+    }
+    // Full weight never narrows the range that worked before weights existed.
+    assert_eq!(weighted(i128::MAX, 10_000), Ok(i128::MAX));
+    assert_eq!(weighted(i128::MAX, 10_001), Err(Error::Overflow));
 }
