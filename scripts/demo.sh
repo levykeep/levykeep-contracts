@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the whole product flow on testnet and checks the balances at the end.
-# It leaves behind one paid job, one open vote and one job collecting quotes.
+# It leaves behind one paid job, one open vote and one job with a quote in stages.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -67,14 +67,15 @@ approve_and_pay & SETTLE=$!
 step "Paying the security company from the operating balance"
 call manager "$FUND" spend_operating --estate_id "$ESTATE" --to "$(addr plumber2)" --amount 400000000 --document_hash "$(hash "security invoice")"
 
-step "Leaving one open vote and one job collecting quotes"
+step "Leaving one open vote and one job with a quote in stages"
 OPEN="$(propose "Repaint stairwells")"
 quote "$OPEN" plumber1 150000000
 quote "$OPEN" plumber2 180000000
 call manager "$WORKS" open_vote --work_id "$OPEN" --quote_id 1 --voting_secs 5184000
 call owner3 "$WORKS" vote --work_id "$OPEN" --unit_id 3 --approve true
 NEXT="$(propose "Resurface car park")"
-quote "$NEXT" plumber1 240000000
+call manager "$WORKS" add_staged_quote --work_id "$NEXT" --contractor "$(addr plumber1)" \
+  --stages '["80000000", "160000000"]' --document_hash "$(hash "$NEXT-plumber1")" >/dev/null
 
 wait "$SETTLE"
 
