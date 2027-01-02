@@ -16,14 +16,23 @@ pub const MAX_TEXT_LEN: u32 = 64;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
+    /// No estate has this id.
     EstateNotFound = 1,
+    /// The estate has no unit with this id.
     UnitNotFound = 2,
+    /// The chair and the manager must be different accounts.
     ChairIsManager = 3,
+    /// The estate is sealed, so its units are fixed.
     EstateSealed = 4,
+    /// An estate needs at least one unit before it is sealed.
     NoUnits = 5,
+    /// A name or label is empty or longer than `MAX_TEXT_LEN` bytes.
     InvalidText = 6,
+    /// A counter reached its largest value.
     Overflow = 7,
+    /// Owners can elect a chair only after the estate is sealed.
     EstateNotSealed = 8,
+    /// The candidate is already the chair.
     AlreadyChair = 9,
 }
 
