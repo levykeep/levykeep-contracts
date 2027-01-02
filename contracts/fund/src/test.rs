@@ -10,20 +10,23 @@ use soroban_sdk::{
 
 const MONTH: u64 = 30 * 24 * 60 * 60;
 
-struct Setup {
-    env: Env,
-    fund: FundContractClient<'static>,
+pub(crate) struct Setup {
+    pub env: Env,
+    pub fund: FundContractClient<'static>,
     registry: RegistryTestClient<'static>,
-    token: TokenClient<'static>,
+    pub token: TokenClient<'static>,
     chair: Address,
     manager: Address,
-    owner: Address,
+    pub owner: Address,
     works: Address,
-    estate: u64,
+    pub estate: u64,
 }
 
 fn setup() -> Setup {
-    let env = Env::default();
+    setup_in(Env::default())
+}
+
+pub(crate) fn setup_in(env: Env) -> Setup {
     env.mock_all_auths();
     env.ledger().set_timestamp(1_000_000);
     let admin = Address::generate(&env);
@@ -58,7 +61,7 @@ fn setup() -> Setup {
     }
 }
 
-fn hash(env: &Env) -> BytesN<32> {
+pub(crate) fn hash(env: &Env) -> BytesN<32> {
     BytesN::from_array(env, &[7; 32])
 }
 

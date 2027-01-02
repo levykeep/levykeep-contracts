@@ -12,6 +12,8 @@ use soroban_sdk::{
 
 #[cfg(test)]
 mod test;
+#[cfg(test)]
+mod test_properties;
 
 /// Basis points in a whole.
 pub const BPS: i128 = 10_000;
@@ -241,12 +243,7 @@ impl FundContract {
         // Traps if the unit does not exist.
         registry(&env).unit(&estate_id, &unit_id);
 
-        let to_reserve = amount
-            .checked_mul(i128::from(fund.reserve_bps))
-            .and_then(|n| n.checked_add(BPS - 1))
-            .ok_or(Error::Overflow)?
-            / BPS;
-        let to_operating = amount - to_reserve;
+        let (to_operating, to_reserve) = split(amount, fund.reserve_bps)?;
         fund.reserve = add(fund.reserve, to_reserve)?;
         fund.operating = add(fund.operating, to_operating)?;
         save(&env, &DataKey::Fund(estate_id), &fund);
@@ -369,6 +366,16 @@ fn charged(levy: &Levy, now: u64) -> Result<i128, Error> {
         .checked_mul(i128::from(periods_billed(levy, now)))
         .and_then(|n| n.checked_add(levy.accrued))
         .ok_or(Error::Overflow)
+}
+
+/// Splits a payment into operating and reserve money. The reserve is rounded up.
+fn split(amount: i128, reserve_bps: u32) -> Result<(i128, i128), Error> {
+    let to_reserve = amount
+        .checked_mul(i128::from(reserve_bps))
+        .and_then(|n| n.checked_add(BPS - 1))
+        .ok_or(Error::Overflow)?
+        / BPS;
+    Ok((amount - to_reserve, to_reserve))
 }
 
 fn add(a: i128, b: i128) -> Result<i128, Error> {
