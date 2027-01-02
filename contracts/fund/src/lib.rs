@@ -368,6 +368,14 @@ impl FundContract {
     }
 }
 
+/// A unit's share of a standard charge, rounded up.
+fn weighted(charge: i128, weight: u32) -> Result<i128, Error> {
+    let weight = i128::from(weight);
+    let whole = (charge / BPS).checked_mul(weight).ok_or(Error::Overflow)?;
+    let rest = (charge % BPS * weight + BPS - 1) / BPS;
+    add(whole, rest)
+}
+
 /// Due dates that have passed under this levy.
 fn periods_billed(levy: &Levy, now: u64) -> u64 {
     if now < levy.start {
@@ -383,14 +391,6 @@ fn charged(levy: &Levy, now: u64) -> Result<i128, Error> {
         .checked_mul(i128::from(periods_billed(levy, now)))
         .and_then(|n| n.checked_add(levy.accrued))
         .ok_or(Error::Overflow)
-}
-
-/// A unit's share of a standard charge, rounded up.
-fn weighted(charge: i128, weight: u32) -> Result<i128, Error> {
-    let weight = i128::from(weight);
-    let whole = (charge / BPS).checked_mul(weight).ok_or(Error::Overflow)?;
-    let rest = (charge % BPS * weight + BPS - 1) / BPS;
-    add(whole, rest)
 }
 
 fn add(a: i128, b: i128) -> Result<i128, Error> {
