@@ -28,22 +28,39 @@ pub const MAX_PAGE: u32 = 50;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
+    /// No job has this id.
     WorkNotFound = 1,
+    /// The job has no quote with this id.
     QuoteNotFound = 2,
+    /// Only the chair or the manager can propose a job.
     NotEstateOfficer = 3,
+    /// The estate must be sealed before jobs are proposed.
     EstateNotSealed = 4,
+    /// The title is empty or longer than `MAX_TITLE_LEN` bytes.
     InvalidTitle = 5,
+    /// The amount must be above zero.
     InvalidAmount = 6,
+    /// The job's current status does not allow this step.
     WrongStatus = 7,
+    /// The job already holds `MAX_QUOTES` quotes.
     TooManyQuotes = 8,
+    /// This contractor has already quoted for the job.
     DuplicateContractor = 9,
+    /// The chair and the manager cannot be contractors.
     ContractorIsOfficer = 10,
+    /// A vote needs at least `MIN_QUOTES` quotes.
     NotEnoughQuotes = 11,
+    /// The voting period is shorter or longer than allowed.
     InvalidVotingPeriod = 12,
+    /// The voting deadline has passed.
     VotingEnded = 13,
+    /// The voting deadline has not passed yet.
     VotingStillOpen = 14,
+    /// This unit has already voted on the job.
     AlreadyVoted = 15,
+    /// The result does not fit in the number type.
     Overflow = 16,
+    /// The reserve cannot cover this quote on top of money already promised to other jobs.
     ReserveTooLow = 17,
 }
 

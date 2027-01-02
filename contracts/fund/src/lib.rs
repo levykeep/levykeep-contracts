@@ -20,16 +20,27 @@ pub const BPS: i128 = 10_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum Error {
+    /// The estate has not opened a fund.
     FundNotFound = 1,
+    /// The estate already has a fund.
     FundExists = 2,
+    /// The estate must be sealed before its fund opens.
     EstateNotSealed = 3,
+    /// The share is zero, above 100%, or not higher than the current share.
     InvalidReserveShare = 4,
+    /// The amount must be above zero.
     InvalidAmount = 5,
+    /// The billing period must be longer than zero seconds.
     InvalidPeriod = 6,
+    /// The operating balance is smaller than the amount.
     InsufficientOperating = 7,
+    /// The reserve is smaller than the amount.
     InsufficientReserve = 8,
+    /// The works contract is already linked and cannot change.
     WorksAlreadySet = 9,
+    /// No works contract is linked yet.
     WorksNotSet = 10,
+    /// The result does not fit in the number type.
     Overflow = 11,
 }
 
